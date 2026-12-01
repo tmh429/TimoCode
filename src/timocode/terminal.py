@@ -86,7 +86,7 @@ class TerminalRenderer:
             Text(banner, style="bold cyan"),
             details,
             Text("\n输入任务开始对话 · ↑/↓ 选择审批 · Enter 确认", style="dim"),
-            Text("/new  /resume  /model  /compact  /status  /exit", style="dim"),
+            Text("/new  /resume  /model  /compact  /skill  /status  /exit", style="dim"),
         )
         self.diagnostics.print(Panel(body, title="Timo Code", border_style="cyan", padding=(1, 2)))
 

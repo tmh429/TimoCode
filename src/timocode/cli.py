@@ -3,6 +3,7 @@
 import asyncio
 import sys
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from functools import partial
 from pathlib import Path
 from typing import Annotated
@@ -19,8 +20,11 @@ from timocode.llm.provider import OpenAICompatibleProvider
 from timocode.security.permissions import PermissionManager
 from timocode.approval import confirm_console
 from timocode.security.workspace import Workspace
+from timocode.skills import SkillCatalog
 from timocode.terminal import TerminalRenderer
 from timocode.tools.coding import create_coding_tools
+from timocode.tools.mcp import connect_tools
+from timocode.tools.registry import ToolRegistry
 
 
 app = typer.Typer(help="TimoCode 终端编程助手", pretty_exceptions_enable=False)
@@ -53,6 +57,7 @@ async def run_task(
     renderer: TerminalRenderer, env_file: Path | None = None,
     summary_context_window: int = 32000, summary_output_tokens: int = 2048,
     auto_resume: bool = False,
+    mcp_config: Path | None = None, skill: str | None = None,
 ) -> int:
     if prompt is not None and not prompt.strip():
         raise ValueError("任务内容不能为空")
@@ -67,25 +72,38 @@ async def run_task(
         context_window=summary_context_window, reserve_output_tokens=summary_output_tokens,
     )
     root = Path.cwd() if workspace is None else workspace.resolve(strict=True)
+    project = Workspace(root)
+    skills = SkillCatalog(project)
+    if skill is not None:
+        if prompt is None:
+            raise ValueError("--skill 需要同时提供任务文本，交互模式可使用 /skill")
+        prompt = skills.apply(skill, prompt)
 
     async def approve(request):
         with renderer.suspend_activity():
             return await confirm_console(request, output=sys.stderr)
 
-    tools = [] if workspace is None else create_coding_tools(
-        Workspace(root), PermissionManager(approve), docker_image=docker_image,
-    )
+    permissions = PermissionManager(approve)
+    tools = [] if workspace is None else list(create_coding_tools(
+        project, permissions, docker_image=docker_image,
+    ))
     settings = load_settings() if env_file is None else load_settings(env_file)
     rules = DEFAULT_SYSTEM_PROMPT
     if workspace is not None:
         rules += "文件修改前先读取 sha256。收到 permission_denied 时停止对应操作并向用户说明。"
     store = SessionStore(sessions_dir)
-    async with OpenAICompatibleProvider(settings) as provider:
+    stack = AsyncExitStack()
+    try:
+        if mcp_config is not None:
+            tools.extend(await connect_tools(stack, mcp_config, root, permissions))
+            ToolRegistry(tools)
+        provider = await stack.enter_async_context(OpenAICompatibleProvider(settings))
         new_session = partial(
             AgentSession.create,
             provider, settings.model, root, store=store, tools=tools,
             system_prompt=rules, max_iterations=max_iterations, max_tokens=max_tokens,
             context_budget=budget, on_event=renderer,
+            skill_catalog=skills if workspace is not None else None,
             trace_directory=(trace_dir or Path(".timocode/traces")) if trace else None,
             trace_secrets=(settings.api_key.get_secret_value(),),
         )
@@ -94,6 +112,7 @@ async def run_task(
             restored = await AgentSession.resume(
                 provider, session_id, store=store, tools=tools, expected_cwd=root,
                 max_iterations=max_iterations, max_tokens=max_tokens, on_event=renderer,
+                skill_catalog=skills if workspace is not None else None,
                 trace_directory=(trace_dir or Path(".timocode/traces")) if trace else None,
                 trace_secrets=(settings.api_key.get_secret_value(),),
             )
@@ -112,6 +131,8 @@ async def run_task(
             )
         renderer.info(f"TimoCode · {session.model}")
         return await run_turn(session, prompt, renderer)
+    finally:
+        await stack.aclose()
 
 
 @app.command()
@@ -132,6 +153,10 @@ def run(
     )] = None,
     summary_context_window: Annotated[int, typer.Option(min=1, help="独立摘要请求的上下文窗口")] = 32000,
     summary_output_tokens: Annotated[int, typer.Option(min=1, help="独立摘要请求的输出预留")] = 2048,
+    mcp_config: Annotated[Path | None, typer.Option(
+        "--mcp-config", exists=True, dir_okay=False, readable=True, help="显式启用的 stdio MCP JSON 配置",
+    )] = None,
+    skill: Annotated[str | None, typer.Option("--skill", help="为当前任务加载工作目录内的 Skill")] = None,
 ) -> None:
     renderer = TerminalRenderer()
     try:
@@ -144,6 +169,7 @@ def run(
             env_file=env_file,
             summary_context_window=summary_context_window, summary_output_tokens=summary_output_tokens,
             auto_resume=prompt is None,
+            mcp_config=mcp_config, skill=skill,
         ))
     except (KeyboardInterrupt, asyncio.CancelledError):
         renderer.error("运行已取消。")

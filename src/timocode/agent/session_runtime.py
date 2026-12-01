@@ -21,6 +21,7 @@ from timocode.agent.state import AgentEvent, AgentState, RunResult
 from timocode.llm.base import LLMProvider, ProviderError
 from timocode.llm.telemetry import bind_http_trace
 from timocode.llm.schemas import AssistantMessage, LLMRequest, Message, SystemMessage, Usage
+from timocode.skills import SkillCatalog
 from timocode.tools.base import Tool
 
 
@@ -32,6 +33,7 @@ class AgentSession:
         token_estimator: TokenEstimator | None = None,
         trace_directory: str | Path | None = None, trace_content: bool = False,
         trace_secrets: Sequence[str] = (),
+        skill_catalog: SkillCatalog | None = None,
     ):
         if snapshot.model is None:
             raise ValueError("会话缺少模型名称")
@@ -50,6 +52,8 @@ class AgentSession:
         self._trace: TraceRecorder | None = None
         self._last_trace: TraceRecorder | None = None
         self._tools = tuple(tools)
+        self._skill_catalog = skill_catalog
+        self._active_tools = self._tools
         self._max_iterations = max_iterations
         self._max_tokens = max_tokens
         self._on_event = on_event
@@ -69,6 +73,7 @@ class AgentSession:
         trace_secrets: Sequence[str] = (),
         context_budget: ContextBudget | None = None,
         auto_compaction: AutoCompactionPolicy | None = None,
+        skill_catalog: SkillCatalog | None = None,
     ) -> "AgentSession":
         store = store if store is not None else SessionStore()
         snapshot = await store.create(
@@ -80,6 +85,7 @@ class AgentSession:
             provider, store, snapshot, tools=tools, max_iterations=max_iterations,
             max_tokens=max_tokens, on_event=on_event, token_estimator=token_estimator,
             trace_directory=trace_directory, trace_content=trace_content, trace_secrets=trace_secrets,
+            skill_catalog=skill_catalog,
         )
 
     @classmethod
@@ -91,6 +97,7 @@ class AgentSession:
         token_estimator: TokenEstimator | None = None,
         trace_directory: str | Path | None = None, trace_content: bool = False,
         trace_secrets: Sequence[str] = (),
+        skill_catalog: SkillCatalog | None = None,
     ) -> "AgentSession":
         store = store if store is not None else SessionStore()
         snapshot = await store.load(session_id)
@@ -101,6 +108,7 @@ class AgentSession:
             provider, store, snapshot, tools=tools, max_iterations=max_iterations,
             max_tokens=max_tokens, on_event=on_event, token_estimator=token_estimator,
             trace_directory=trace_directory, trace_content=trace_content, trace_secrets=trace_secrets,
+            skill_catalog=skill_catalog,
         )
 
     @staticmethod
@@ -159,8 +167,11 @@ class AgentSession:
         return self._context_report(self._snapshot.context_messages)
 
     def _build_agent(self) -> Agent:
+        # 项目 Skill 随每轮重新发现，会话头只记录启动时配置的工具。
+        loader = self._skill_catalog.loader() if self._skill_catalog is not None else None
+        self._active_tools = self._tools if loader is None else (*self._tools, loader)
         return Agent(
-            self._provider, self.model, tools=self._tools,
+            self._provider, self.model, tools=self._active_tools,
             initial_messages=self._snapshot.context_messages, max_iterations=self._max_iterations,
             max_tokens=self._max_tokens, on_event=self._handle_event,
             context_budget=self._header.context_budget, token_estimator=self._token_estimator,
@@ -174,7 +185,7 @@ class AgentSession:
     def _context_report(self, messages: Sequence[Message]) -> ContextReport:
         _, report = ContextBuilder(self._header.context_budget, self._token_estimator).build(LLMRequest(
             model=self.model, messages=list(messages),
-            tools=[tool.definition for tool in self._tools], max_tokens=self._max_tokens,
+            tools=[tool.definition for tool in self._active_tools], max_tokens=self._max_tokens,
         ))
         return report
 

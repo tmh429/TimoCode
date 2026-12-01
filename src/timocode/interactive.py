@@ -3,6 +3,7 @@
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import closing
+from pathlib import Path
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_input
@@ -13,6 +14,8 @@ from timocode.agent.session_runtime import AgentSession
 from timocode.agent.context import ContextBudget
 from timocode.agent.summarization import SummaryError
 from timocode.llm.base import ProviderError
+from timocode.security.workspace import Workspace
+from timocode.skills import SkillCatalog
 from timocode.terminal import TerminalRenderer
 
 
@@ -35,7 +38,9 @@ async def conversation_loop(
     read_line: Callable[[], Awaitable[str]], renderer: TerminalRenderer,
     resume_session: Callable[[str], Awaitable[AgentSession]] | None = None,
     summary_budget: ContextBudget | None = None,
+    skills: SkillCatalog | None = None,
 ) -> int:
+    selected_skill: str | None = None
     while True:
         try:
             line = await read_line()
@@ -62,10 +67,26 @@ async def conversation_loop(
                 renderer.error(f"新建会话失败，当前会话为 {session.session_id}。{error}")
                 continue
             session = replacement
+            selected_skill = None
             renderer.info(f"[session] {session.session_id}")
             renderer.info(f"[model] {session.model}")
             continue
         parts = text.split()
+        if parts[0] == "/skill":
+            if skills is None:
+                renderer.error("当前交互入口未配置 Skill。")
+                continue
+            try:
+                if len(parts) == 1:
+                    renderer.info("可用 Skill · " + ("、".join(skills.names()) or "无"))
+                elif len(parts) == 2 and parts[1] in skills.names():
+                    selected_skill = parts[1]
+                    renderer.info(f"下一条任务将使用 Skill {selected_skill}。")
+                else:
+                    raise ValueError("用法为 /skill 或 /skill <可用的 Skill 名称>。")
+            except (OSError, ValueError) as error:
+                renderer.error(str(error))
+            continue
         if parts[0] == "/compact":
             try:
                 if len(parts) > 2:
@@ -116,13 +137,21 @@ async def conversation_loop(
                 renderer.error(f"恢复失败，当前会话为 {session.session_id}。{error}")
                 continue
             session = replacement
+            selected_skill = None
             renderer.info(f"[session] {session.session_id}")
             renderer.info(f"[model] {session.model}")
             continue
         if text.startswith("/"):
-            renderer.error("未知命令。可用命令为 /new、/resume <会话ID>、/model [名称]、/compact [保留回合数]、/status 和 /exit，命令单独占一行。")
+            renderer.error("未知命令。可用命令为 /new、/resume、/model、/compact、/skill、/status 和 /exit。")
             continue
         # 输入文本保留原始缩进，strip 仅用于空白判断与命令识别。
+        if selected_skill is not None and skills is not None:
+            name, selected_skill = selected_skill, None
+            try:
+                line = skills.apply(name, line)
+            except (OSError, ValueError) as error:
+                renderer.error(str(error))
+                continue
         await run_turn(session, line, renderer)
 
 
@@ -132,6 +161,7 @@ async def interact(
     resume_session: Callable[[str], Awaitable[AgentSession]] | None = None,
     summary_budget: ContextBudget | None = None,
 ) -> int:
+    skills = SkillCatalog(Workspace(Path(session.snapshot.header.cwd)))
     with closing(create_input(stdin=sys.stdin)) as terminal_input:
         prompt = PromptSession(input=terminal_input, output=create_output(stdout=sys.stderr))
         return await conversation_loop(
@@ -139,4 +169,5 @@ async def interact(
             read_line=lambda: prompt.prompt_async("timo> "), renderer=renderer,
             resume_session=resume_session,
             summary_budget=summary_budget,
+            skills=skills,
         )
